@@ -168,55 +168,30 @@ async function recordWebsiteVisit(fullUrl) {
 }
 
 /**
- * Compiles all log entries into a single string for the API.
- * @param {Array<Object>} logs - Array of log entries.
- * @returns {string} A single string with all log data.
- */
-function compileLogData(logs) {
-  if (!logs || logs.length === 0) return "";
-  return logs
-    .map(log => log.timestampWithTimezone) // Just the timestamp
-    .join('\n')
-    .trim();
-}
-
-/**
  * Sends the compiled data string to the API.
- * @param {string} dataString - The compiled string of log data.
- * @param {Array<Object>} logs - Array of log entries to determine domains for event names.
+ * @param {Array<Object>} logs - Array of log entries to send; one request per log.
  * @returns {Promise<boolean>} True if the API request was successful, false otherwise.
  */
-async function performApiSend(dataString, logs) {
-  if (!dataString || !logs || logs.length === 0) {
-    console.log("No data string or logs to send to API.");
-    return true; // No data means nothing to fail on
+async function performApiSend(logs) {
+  if (!logs || logs.length === 0) {
+    console.log("No logs to send to API.");
+    return true; // Nothing to send is not a failure
   }
 
-  // Group logs by domain and send separate API calls for each domain
-  const logsByDomain = {};
-  logs.forEach(log => {
-    const domain = log.processedHostname;
-    if (!logsByDomain[domain]) {
-      logsByDomain[domain] = [];
-    }
-    logsByDomain[domain].push(log);
-  });
-
   let allSuccessful = true;
-  
-  for (const [domain, domainLogs] of Object.entries(logsByDomain)) {
-    const domainDataString = domainLogs
-      .map(log => log.timestampWithTimezone)
-      .join('\n')
-      .trim();
-      
+
+  for (const log of logs) {
+    const domain = log.processedHostname;
+    // Defensive: ensure only a single-line timestamp is sent
+    const singleTimestamp = String(log.timestampWithTimezone).split('\n')[0].trim();
+
     const requestBody = {
       username: "shatayu",
       eventName: `personalLaptopUse:${domain}`,
-      data: domainDataString
+      data: singleTimestamp
     };
 
-    console.log(`Sending API request for domain: ${domain}. Data length:`, domainDataString.length);
+    console.log(`Sending API request for domain: ${domain}. Single timestamp payload.`);
     try {
       const response = await fetch(API_ENDPOINT, {
         method: 'POST',
@@ -236,9 +211,8 @@ async function performApiSend(dataString, logs) {
       allSuccessful = false;
     }
   }
-  
-  return allSuccessful;
 
+  return allSuccessful;
 }
 
 /**
@@ -291,8 +265,7 @@ async function checkAndProcessLogs(isForced = false) {
 
     if (isForced || moreThan24Hours || differentUTCDay) {
       console.log('Conditions met or forced. Preparing to send logs.');
-      const dataString = compileLogData(logs);
-      const success = await performApiSend(dataString, logs);
+      const success = await performApiSend(logs);
 
       if (success) {
         await clearAllLogs();
