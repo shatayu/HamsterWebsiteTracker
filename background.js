@@ -44,6 +44,43 @@ function getTopLevelDomain(hostname) {
   return parts.slice(-2).join('.');
 }
 
+// --- ML interview-prep detection -------------------------------------------
+// Karpathy "Neural Networks: Zero to Hero" playlist + its videos, and the
+// Notion notes pages for that course, log to a dedicated `interview.*` event
+// (separate from generic personalLaptopUse) so the Day-at-a-Glance / habit
+// tracker can show an "Interview prep" track. Edit the lists below to retune.
+const KARPATHY_PLAYLIST = 'PLAqhIrjkxbuWI23v9cThsA9GvCAUhRvKZ';
+const KARPATHY_VIDEO_IDS = new Set([
+  'VMj-3S1tku0','PaCmpygFfXo','TCH_1BHY58I','P6sfmUTpUmc','q8SA3rM6ckI',
+  't3YJ5hKiMQ0','zduSFxRajkE','l8pRSuU81PU','kCc8FmEb1nY','bZQun8Y4L2A'
+]);
+const NOTION_PREP_RE = /karpathy|micrograd|makemore|wavenet|tokenizer|backprop|(?:^|[\/-])ep[-\s]?\d/i;
+
+/**
+ * Returns 'interview.youtube' / 'interview.notion' for ML-prep URLs, else null.
+ * @param {string} fullUrl
+ * @returns {string|null}
+ */
+function detectInterviewEvent(fullUrl) {
+  try {
+    const u = new URL(fullUrl);
+    const host = u.hostname.replace(/^www\./, '');
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      const v = u.searchParams.get('v');
+      const list = u.searchParams.get('list');
+      if (list === KARPATHY_PLAYLIST || (v && KARPATHY_VIDEO_IDS.has(v))) return 'interview.youtube';
+      return null;
+    }
+    if (host === 'notion.so' || host.endsWith('.notion.so') || host.endsWith('.notion.site')) {
+      if (NOTION_PREP_RE.test(decodeURIComponent(u.pathname))) return 'interview.notion';
+      return null;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
 /**
  * Generates a timestamp string in ISO 8601 format with timezone.
  * Example: "2025-09-11T20:44:27-04:00"
@@ -97,6 +134,24 @@ function isSameUTCDay(ts1, ts2) {
  */
 async function recordWebsiteVisit(fullUrl) {
   try {
+    // Interview-prep detection runs first and bypasses the same-domain dedup
+    // and allowlist so Karpathy videos / ML-notes Notion pages always log to
+    // interview.*. This is additive — normal personalLaptopUse logging still
+    // runs below.
+    const interviewEvent = detectInterviewEvent(fullUrl);
+    if (interviewEvent) {
+      const idata = await chrome.storage.local.get([LOGS_STORAGE_KEY, LIVE_MODE_KEY]);
+      const ilogs = idata[LOGS_STORAGE_KEY] || [];
+      ilogs.push({
+        eventNameOverride: interviewEvent,
+        timestampWithTimezone: getTimestampWithTimezone(),
+        loggedAtMS: Date.now()
+      });
+      await chrome.storage.local.set({ [LOGS_STORAGE_KEY]: ilogs });
+      console.log('Interview-prep logged:', interviewEvent);
+      if (idata[LIVE_MODE_KEY]) checkAndProcessLogs(true);
+    }
+
     const settings = await chrome.storage.local.get([
       ALLOWLIST_MODE_KEY, 
       ALLOWLIST_DOMAINS_KEY, 
@@ -187,7 +242,7 @@ async function performApiSend(logs) {
 
     const requestBody = {
       username: "shatayu",
-      eventName: `personalLaptopUse:${domain}`,
+      eventName: log.eventNameOverride || `personalLaptopUse:${domain}`,
       data: singleTimestamp
     };
 
