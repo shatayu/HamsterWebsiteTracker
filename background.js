@@ -1,3 +1,5 @@
+importScripts('study.js');
+
 // Constants
 const LOGS_STORAGE_KEY = 'websiteTrackerLogs';
 const LAST_SENT_TIMESTAMP_KEY = 'websiteTrackerLastSent';
@@ -95,10 +97,6 @@ function getTimestampWithTimezone(date = new Date()) {
   const offsetSign = timezoneOffset <= 0 ? '+' : '-';
   const offsetString = `${offsetSign}${offsetHours.toString().padStart(2, '0')}:${offsetMinutes.toString().padStart(2, '0')}`;
   
-  // Get ISO string and replace Z with timezone offset
-  const isoString = date.toISOString();
-  const localDateTime = isoString.slice(0, 19); // Remove the Z
-  
   // Create local time with proper timezone offset
   const year = date.getFullYear();
   const month = (date.getMonth() + 1).toString().padStart(2, '0');
@@ -125,280 +123,161 @@ function isSameUTCDay(ts1, ts2) {
          date1.getUTCDate() === date2.getUTCDate();
 }
 
-// --- Core Logic Functions ---
+// Serialize local queue updates while network requests run independently.
+let localState = Promise.resolve();
+function withLocalState(operation) {
+  const result = localState.then(operation);
+  localState = result.catch(() => {});
+  return result;
+}
 
-/**
- * Records a website visit, respects allowlist, and triggers send if in live mode.
- * Only logs if the top-level domain is different from the previous visit.
- * @param {string} fullUrl - The full URL of the visited website.
- */
 async function recordWebsiteVisit(fullUrl) {
-  try {
-    // Interview-prep detection runs first and bypasses the same-domain dedup
-    // and allowlist so Karpathy videos / ML-notes Notion pages always log to
-    // interview.*. This is additive — normal personalLaptopUse logging still
-    // runs below.
-    const interviewEvent = detectInterviewEvent(fullUrl);
-    if (interviewEvent) {
-      const idata = await chrome.storage.local.get([LOGS_STORAGE_KEY, LIVE_MODE_KEY]);
-      const ilogs = idata[LOGS_STORAGE_KEY] || [];
-      ilogs.push({
-        eventNameOverride: interviewEvent,
-        timestampWithTimezone: getTimestampWithTimezone(),
-        loggedAtMS: Date.now()
-      });
-      await chrome.storage.local.set({ [LOGS_STORAGE_KEY]: ilogs });
-      console.log('Interview-prep logged:', interviewEvent);
-      if (idata[LIVE_MODE_KEY]) checkAndProcessLogs(true);
-    }
-
-    const settings = await chrome.storage.local.get([
-      ALLOWLIST_MODE_KEY, 
-      ALLOWLIST_DOMAINS_KEY, 
-      LIVE_MODE_KEY,
-      LAST_VISITED_DOMAIN_KEY
+  const date = new Date();
+  const hostname = new URL(fullUrl).hostname.replace(/^www\./, '');
+  const domain = getTopLevelDomain(hostname);
+  const interviewEvent = detectInterviewEvent(fullUrl);
+  const sendNow = await withLocalState(async () => {
+    const state = await chrome.storage.local.get([
+      ALLOWLIST_MODE_KEY, ALLOWLIST_DOMAINS_KEY, LIVE_MODE_KEY,
+      LAST_VISITED_DOMAIN_KEY, LOGS_STORAGE_KEY
     ]);
-    const allowlistModeEnabled = !!settings[ALLOWLIST_MODE_KEY];
-    const allowlistedDomains = settings[ALLOWLIST_DOMAINS_KEY] || [];
-    const liveModeEnabled = !!settings[LIVE_MODE_KEY];
-    const lastVisitedDomain = settings[LAST_VISITED_DOMAIN_KEY] || null;
-
-    const parsedUrl = new URL(fullUrl);
-    let hostname = parsedUrl.hostname;
-
-    // Remove "www." if it exists
-    if (hostname.startsWith('www.')) {
-      hostname = hostname.substring(4);
-    }
-
-    // Get the top-level domain for comparison
-    const currentTopLevelDomain = getTopLevelDomain(hostname);
-    
-    // Check if this is the same top-level domain as the last visit
-    if (lastVisitedDomain === currentTopLevelDomain) {
-      console.log(`Same top-level domain as last visit (${currentTopLevelDomain}). Not logging.`);
-      return;
-    }
-
-    if (allowlistModeEnabled) {
-      if (!allowlistedDomains.includes(hostname)) {
-        console.log(`Allowlist: ${hostname} not in list. Not logging.`);
-        // Still update the last visited domain even for non-allowlisted sites
-        await chrome.storage.local.set({ [LAST_VISITED_DOMAIN_KEY]: currentTopLevelDomain });
-        console.log('Updated last visited domain to:', currentTopLevelDomain, '(non-allowlisted)');
-        return;
-      }
-      console.log(`Allowlist: ${hostname} is in list. Proceeding.`);
-    }
-
-    const logEntry = {
-      processedHostname: hostname,
-      timestampWithTimezone: getTimestampWithTimezone(),
-      loggedAtMS: Date.now()
+    const visit = {
+      timestampWithTimezone: getTimestampWithTimezone(date),
+      loggedAtMS: date.getTime()
     };
+    const changes = {};
+    const entries = [];
+    if (interviewEvent) entries.push({ ...visit, eventNameOverride: interviewEvent });
+    if (domain !== state[LAST_VISITED_DOMAIN_KEY]) {
+      changes[LAST_VISITED_DOMAIN_KEY] = domain;
+      if (!state[ALLOWLIST_MODE_KEY] || (state[ALLOWLIST_DOMAINS_KEY] ?? []).includes(hostname)) {
+        entries.push({ ...visit, processedHostname: hostname });
+      }
+    }
+    if (entries.length) changes[LOGS_STORAGE_KEY] = [...(state[LOGS_STORAGE_KEY] ?? []), ...entries];
+    if (Object.keys(changes).length) await chrome.storage.local.set(changes);
+    return entries.length && state[LIVE_MODE_KEY];
+  });
+  if (sendNow) checkAndProcessLogs(true);
+}
 
-    const data = await chrome.storage.local.get(LOGS_STORAGE_KEY);
-    const logs = data[LOGS_STORAGE_KEY] || [];
-    logs.push(logEntry);
-    
-    // Update both the logs and the last visited domain
-    await chrome.storage.local.set({ 
-      [LOGS_STORAGE_KEY]: logs,
-      [LAST_VISITED_DOMAIN_KEY]: currentTopLevelDomain
+async function sendLog(log) {
+  const eventName = log.eventNameOverride || `personalLaptopUse:${log.processedHostname}`;
+  const data = log.eventNameOverride === STUDY_EVENT
+    // The legacy Hamster writer expects a string. Keep apostrophes JSON-escaped
+    // so arbitrary saved URLs survive its handling of text values.
+    ? JSON.stringify(log.data).replaceAll("'", '\\u0027')
+    : String(log.timestampWithTimezone).split('\n')[0].trim();
+  try {
+    const response = await fetch(API_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'shatayu', eventName, data }),
+      signal: AbortSignal.timeout(20000)
     });
-    
-    console.log('Website logged:', logEntry.processedHostname, '@', logEntry.timestampWithTimezone);
-    console.log('Updated last visited domain to:', currentTopLevelDomain);
-
-    if (liveModeEnabled) {
-      console.log('Live mode enabled. Triggering immediate log send attempt.');
-      // Call checkAndProcessLogs with isForced = true to send immediately.
-      // This sends *all* accumulated logs, not just the current one.
-      checkAndProcessLogs(true);
-    }
-
+    if (!response.ok) console.error('Hamster rejected', eventName, response.status);
+    return response.ok;
   } catch (error) {
-    console.error('Error recording website visit for URL:', fullUrl, error);
+    console.error('Could not send Hamster log:', error);
+    return false;
   }
 }
 
-/**
- * Sends the compiled data string to the API.
- * @param {Array<Object>} logs - Array of log entries to send; one request per log.
- * @returns {Promise<boolean>} True if the API request was successful, false otherwise.
- */
-async function performApiSend(logs) {
-  if (!logs || logs.length === 0) {
-    console.log("No logs to send to API.");
-    return true; // Nothing to send is not a failure
-  }
+let sendQueue = Promise.resolve();
+function checkAndProcessLogs(force = false) {
+  const result = sendQueue.then(async () => {
+    const state = await withLocalState(() => chrome.storage.local.get([
+      LOGS_STORAGE_KEY, LAST_SENT_TIMESTAMP_KEY, LIVE_MODE_KEY
+    ]));
+    const logs = state[LOGS_STORAGE_KEY] ?? [];
+    if (!logs.length) return 'No logs to send.';
 
-  let allSuccessful = true;
-
-  for (const log of logs) {
-    const domain = log.processedHostname;
-    // Defensive: ensure only a single-line timestamp is sent
-    const singleTimestamp = String(log.timestampWithTimezone).split('\n')[0].trim();
-
-    const requestBody = {
-      username: "shatayu",
-      eventName: log.eventNameOverride || `personalLaptopUse:${domain}`,
-      data: singleTimestamp
-    };
-
-    console.log(`Sending API request for domain: ${domain}. Single timestamp payload.`);
-    try {
-      const response = await fetch(API_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody)
-      });
-
-      const responseText = await response.text();
-      if (!response.ok) {
-        console.error(`API request failed for ${domain}: ${response.status} - ${responseText}`);
-        allSuccessful = false;
-      } else {
-        console.log(`API request successful for ${domain}:`, responseText);
-      }
-    } catch (error) {
-      console.error(`Error sending data to API for ${domain}:`, error);
-      allSuccessful = false;
-    }
-  }
-
-  return allSuccessful;
-}
-
-/**
- * Clears all logs from local storage.
- */
-async function clearAllLogs() {
-  try {
-    await chrome.storage.local.remove(LOGS_STORAGE_KEY);
-    console.log('All website logs cleared from storage.');
-  } catch (error) {
-    console.error('Error clearing logs:', error);
-  }
-}
-
-/**
- * Updates the last sent timestamp in local storage to now.
- */
-async function updateLastSentTimestamp() {
-  try {
-    await chrome.storage.local.set({ [LAST_SENT_TIMESTAMP_KEY]: Date.now() });
-    console.log('Last sent timestamp updated.');
-  } catch (error) {
-    console.error('Error updating last sent timestamp:', error);
-  }
-}
-
-/**
- * Checks conditions and, if met or forced, sends logs to the API.
- * @param {boolean} isForced - If true, sends logs regardless of time/day conditions.
- */
-async function checkAndProcessLogs(isForced = false) {
-  console.log(`Checking logs. Forced: ${isForced}`);
-  try {
-    const data = await chrome.storage.local.get([LOGS_STORAGE_KEY, LAST_SENT_TIMESTAMP_KEY]);
-    const logs = data[LOGS_STORAGE_KEY] || [];
-    const lastSentTimestamp = data[LAST_SENT_TIMESTAMP_KEY] || 0;
-
-    if (logs.length === 0) {
-      console.log('No logs to process.');
-      return;
-    }
-
+    const lastSent = state[LAST_SENT_TIMESTAMP_KEY] || 0;
     const now = Date.now();
-    const timeSinceLastSend = now - lastSentTimestamp;
-    const moreThan24Hours = timeSinceLastSend > TWENTY_FOUR_HOURS_MS;
-    const differentUTCDay = !isSameUTCDay(lastSentTimestamp, now);
+    const due = now - lastSent > TWENTY_FOUR_HOURS_MS || !isSameUTCDay(lastSent, now);
+    if (!force && !state[LIVE_MODE_KEY] && !due) return;
 
-    console.log(`Logs found: ${logs.length}. Last sent: ${lastSentTimestamp ? new Date(lastSentTimestamp).toISOString() : 'Never'}.`);
-    console.log(`More than 24 hours: ${moreThan24Hours}. Different UTC day: ${differentUTCDay}.`);
-
-    if (isForced || moreThan24Hours || differentUTCDay) {
-      console.log('Conditions met or forced. Preparing to send logs.');
-      const success = await performApiSend(logs);
-
-      if (success) {
-        await clearAllLogs();
-        await updateLastSentTimestamp();
-      } else {
-        console.warn('API send failed. Logs will remain for next attempt.');
-      }
-    } else {
-      console.log('Conditions not met for sending logs.');
+    let sent = 0;
+    for (const [index, log] of logs.entries()) {
+      if (!await sendLog(log)) continue;
+      await withLocalState(async () => {
+        const { [LOGS_STORAGE_KEY]: pending } = await chrome.storage.local.get(LOGS_STORAGE_KEY);
+        pending.splice(index - sent, 1);
+        await chrome.storage.local.set({ [LOGS_STORAGE_KEY]: pending });
+      });
+      sent++;
     }
-  } catch (error) {
-    console.error('Error in checkAndProcessLogs:', error);
+    if (sent === logs.length) {
+      await chrome.storage.local.set({ [LAST_SENT_TIMESTAMP_KEY]: Date.now() });
+      return `Sent ${sent} ${sent === 1 ? 'log' : 'logs'} to Hamster.`;
+    }
+    return `Sent ${sent} of ${logs.length}. Failed logs are queued for retry.`;
+  }).catch(error => {
+    console.error('Error processing Hamster logs:', error);
+    return 'Could not finish sending logs to Hamster.';
+  });
+  sendQueue = result;
+  return result;
+}
+
+function trackStudy(options) {
+  return updateStudy(options).catch(error => console.error('Could not update study session:', error));
+}
+
+function trackWebsite(url) {
+  if (url?.startsWith('http:') || url?.startsWith('https:')) {
+    return recordWebsiteVisit(url).catch(error => console.error('Could not log website visit:', error));
   }
 }
 
-// --- Event Listeners ---
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'complete' && tab.url && (tab.url.startsWith('http:') || tab.url.startsWith('https:'))) {
-    console.log('Tab updated and complete:', tab.url);
-    recordWebsiteVisit(tab.url); // Pass the full tab.url here
-  }
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (tab.active && (change.url !== undefined || change.status === 'complete')) trackStudy();
+  if (change.status === 'complete') trackWebsite(tab.url);
 });
 
-chrome.tabs.onActivated.addListener(async (activeInfo) => {
-  try {
-    const tab = await chrome.tabs.get(activeInfo.tabId);
-    if (tab && tab.url && (tab.url.startsWith('http:') || tab.url.startsWith('https:'))) {
-      console.log('Tab activated:', tab.url);
-      recordWebsiteVisit(tab.url); // Pass the full tab.url here
-    }
-  } catch (error) {
-    // The tab might be closed before we can get it, or it might be a special tab without a URL
-    if (error.message.includes('No tab with id') || error.message.includes('cannot be scripted')) {
-      // console.warn(`Could not get tab info for tabId ${activeInfo.tabId}: ${error.message}`);
-    } else {
-      console.error('Error in onActivated listener:', error);
-    }
-  }
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  trackStudy();
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  trackWebsite(tab?.url);
 });
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === SEND_DATA_ALARM_NAME) {
-    console.log('Hourly alarm triggered: checking logs.');
-    // Don't force send from alarm if live mode might be on, as that handles its own forced sends.
-    // The alarm still serves as a fallback for other conditions if live mode is off.
-    chrome.storage.local.get(LIVE_MODE_KEY, (settings) => {
-        if (!settings[LIVE_MODE_KEY]) {
-            checkAndProcessLogs(false); // isForced = false
-        }
-    });
-  }
+chrome.tabs.onRemoved.addListener(tabId => trackStudy({ closedTabId: tabId }));
+chrome.tabs.onReplaced.addListener(() => trackStudy());
+chrome.windows.onFocusChanged.addListener(windowId => {
+  trackStudy({ blurred: windowId === chrome.windows.WINDOW_ID_NONE });
+});
+
+chrome.alarms.onAlarm.addListener(({ name }) => {
+  if (name === STUDY_ALARM) trackStudy();
+  if (name === SEND_DATA_ALARM_NAME) checkAndProcessLogs();
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === "forceSendData") {
-    console.log('forceSendData message received from popup.');
-    checkAndProcessLogs(true) // isForced = true
-      .then(() => sendResponse({ status: "Data processing initiated (forced by popup)." }))
-      .catch(error => {
-        console.error("Error during forced send from popup:", error);
-        sendResponse({ status: `Error: ${error.message}`});
-      });
-    return true; 
+  let result;
+  if (request.action === 'forceSendData') {
+    result = checkAndProcessLogs(true).then(status => ({ status }));
+  } else if (request.action === 'saveStudyMaterial') {
+    result = updateStudy({ save: true });
+  } else if (request.action === 'removeStudyMaterial') {
+    result = updateStudy({ removeUrl: request.url });
+  } else {
+    return false;
   }
+  result.then(sendResponse, error => {
+    console.error('Extension request failed:', error);
+    sendResponse({ message: 'Could not update Study material.' });
+  });
+  return true;
 });
 
-chrome.runtime.onStartup.addListener(() => {
-  console.log("Extension started up. Performing initial log check.");
-  checkAndProcessLogs(); // isForced = false by default
-});
+async function initialize() {
+  if (!await chrome.alarms.get(SEND_DATA_ALARM_NAME)) {
+    await chrome.alarms.create(SEND_DATA_ALARM_NAME, { periodInMinutes: 60 });
+  }
+  await trackStudy();
+  await checkAndProcessLogs();
+}
 
-// --- Initialization ---
-// Create the alarm when the extension is installed or updated, or on browser startup.
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(SEND_DATA_ALARM_NAME, { periodInMinutes: 60 });
-  console.log('Hourly alarm for sending data created/verified.');
-  checkAndProcessLogs(); // isForced = false by default
-});
-
-console.log('Background script loaded. Logging and periodic checks are active.');
+for (const event of [chrome.runtime.onStartup, chrome.runtime.onInstalled]) {
+  event.addListener(() => initialize().catch(error => console.error('Could not initialize logging:', error)));
+}

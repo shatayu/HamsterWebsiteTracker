@@ -6,6 +6,50 @@ const LOGS_STORAGE_KEY = 'websiteTrackerLogs';
 const ALLOWLIST_MODE_KEY = 'allowlistModeEnabled';
 const ALLOWLIST_DOMAINS_KEY = 'allowlistDomains';
 const LIVE_MODE_KEY = 'liveModeEnabled';
+const STUDY_MATERIALS_KEY = 'studyMaterials';
+const ACTIVE_STUDY_KEY = 'activeStudy';
+
+async function updateStudyList() {
+  const state = await chrome.storage.local.get([STUDY_MATERIALS_KEY, ACTIVE_STUDY_KEY]);
+  const materials = state[STUDY_MATERIALS_KEY] ?? [];
+  const active = materials.find(item => item.url === state[ACTIVE_STUDY_KEY]?.url);
+  const now = document.getElementById('studyNow');
+  now.hidden = !active;
+  now.textContent = active ? `Studying ${active.title}` : '';
+
+  const list = document.getElementById('studyList');
+  const rows = materials.map(material => {
+    const row = document.createElement('li');
+    const link = document.createElement('a');
+    link.href = material.url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = material.title;
+    link.title = material.url;
+    const remove = document.createElement('button');
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove ${material.title}`);
+    remove.addEventListener('click', () => updateMaterial({ action: 'removeStudyMaterial', url: material.url }));
+    row.append(link, remove);
+    return row;
+  });
+  if (!rows.length) {
+    const empty = document.createElement('li');
+    empty.textContent = 'No saved links yet.';
+    rows.push(empty);
+  }
+  list.replaceChildren(...rows);
+}
+
+async function updateMaterial(request) {
+  const status = document.getElementById('studyStatus');
+  try {
+    const response = await chrome.runtime.sendMessage(request);
+    status.textContent = response.message;
+  } catch {
+    status.textContent = 'Could not update Study material.';
+  }
+}
 
 function updateLogSummary() {
   const totalElement = document.getElementById('logSummaryTotal');
@@ -29,10 +73,12 @@ function updateLogSummary() {
     totalElement.textContent = `Total logged entries since last sync: ${logs.length}`;
 
     const siteCounts = logs.reduce((acc, logEntry) => {
-      const site = logEntry.processedHostname || 'unknown_site';
+      const site = logEntry.eventNameOverride === 'study.material'
+        ? 'Study sessions'
+        : logEntry.processedHostname || logEntry.eventNameOverride || 'Unknown site';
       acc[site] = (acc[site] || 0) + 1;
       return acc;
-    }, {});
+    }, Object.create(null));
 
     breakdownListElement.innerHTML = ''; // Clear previous list
 
@@ -120,6 +166,16 @@ document.addEventListener('DOMContentLoaded', () => {
   // Initial load of log summary
   updateLogSummary();
   loadSettings();
+  updateStudyList();
+  chrome.commands.getAll().then(commands => {
+    const shortcut = commands.find(command => command.name === 'save-study-material')?.shortcut;
+    document.getElementById('studyShortcut').textContent = shortcut
+      ? `Save a tab with ${shortcut}.`
+      : 'Set a shortcut under Extension keyboard shortcuts in Edge.';
+  });
+  document.getElementById('saveStudyMaterial').addEventListener('click', () => {
+    updateMaterial({ action: 'saveStudyMaterial' });
+  });
 
   if (toggleSettingsBtn && settingsSection) {
     toggleSettingsBtn.addEventListener('click', () => {
@@ -169,6 +225,10 @@ document.addEventListener('DOMContentLoaded', () => {
 // Listen for storage changes to keep the summary up-to-date if logs are cleared by the background script
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'local') {
+    const active = changes[ACTIVE_STUDY_KEY];
+    if (changes[STUDY_MATERIALS_KEY] || (active && active.oldValue?.url !== active.newValue?.url)) {
+      updateStudyList();
+    }
     if (changes[LOGS_STORAGE_KEY]) {
       console.log('Detected storage change for logs. Updating summary.');
       updateLogSummary();
